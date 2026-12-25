@@ -31,6 +31,7 @@ Passwarium — сервер раздачи приложения и хранен�
     python3 server.py                 # порт 8800, слушает 127.0.0.1
     python3 server.py --port 9000 --bind 0.0.0.0
 """
+import hermes
 import hashlib
 import hmac
 import ipaddress
@@ -78,6 +79,8 @@ V3_FIELDS = {'v', 'kdf', 'iv', 'ct', 'updatedAt'}
 LEGACY_FIELDS = {'v', 'iterations', 'salt', 'iv', 'ct', 'mac', 'updatedAt'}
 
 STATIC = {
+    '/jose.js': ('jose.js', 'text/javascript; charset=utf-8'),
+    '/hermes.js': ('hermes.js', 'text/javascript; charset=utf-8'),
     '/': ('index.html', 'text/html; charset=utf-8'),
     '/index.html': ('index.html', 'text/html; charset=utf-8'),
     '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
@@ -102,7 +105,7 @@ PERMISSIONS_POLICY = ('accelerometer=(), camera=(), geolocation=(), gyroscope=()
 
 # ---------- rate limit: окно 60 с, лимиты по типу запроса ----------
 RATE_WINDOW = 60.0
-RATE_LIMITS = {'GET': 120, 'PUT': 30, 'POST': 30}
+RATE_LIMITS = {'HERMES': 600, 'GET': 120, 'PUT': 30, 'POST': 30}
 _rate_lock = threading.Lock()
 _rate = {}  # ip -> {method: (window_start, count)}
 
@@ -345,13 +348,54 @@ class Handler(BaseHTTPRequestHandler):
             if asha and not self._check_auth(vid, asha):
                 return
             # служебные хеши наружу не отдаём
+            h = obj.pop('_hermes', None)
             obj = {k: v for k, v in obj.items() if k not in ('wsha', 'asha')}
+            if h:
+                obj['delegation'] = dict(revision=h['revision'], versions={
+                    i: g['version'] for i, g in h['grants'].items()})
             self._send(200, json.dumps(obj, ensure_ascii=False).encode('utf-8'))
         else:
             self._send(404, b'not found', 'text/plain; charset=utf-8')
 
     # ---------- POST: создание сейфа ----------
+    def _hermes(self):
+        self.close_connection = True
+        parts = self.path.split('/')
+        if len(parts) != 4 or not VAULT_ID_RE.fullmatch(parts[2]) or not hermes.enabled(parts[2]):
+            return self._send(404)
+        vid, op = parts[2:]
+        body = self._read_body()
+        if body is None:
+            return
+        with hermes.LOCK:
+            obj = load_vault(vid)
+            if not obj or not obj.get('asha'):
+                return self._send(404)
+            if op in hermes.OWNER:
+                if not self._check_auth(vid, obj['asha']):
+                    return
+            elif not hmac.compare_digest(self._bearer() or '', hermes.TOKEN):
+                return self._send(401)
+            h = obj.get('_hermes') or hermes.empty()
+            if '_hermes' not in obj:
+                h['revision'] = obj['iv']
+            changed = hermes.sweep(h)
+            try:
+                result = hermes.action(h, op, json.loads(body))
+            except (TypeError, KeyError, ValueError):
+                return self._send(404)
+            if changed or op not in ('list', 'dashboard', 'status'):
+                obj['_hermes'] = h
+                write_vault(vid, obj)
+        if op == 'open' and result['status'] == 'pending':
+            threading.Thread(target=hermes.notify, daemon=True).start()
+        self._send(200, json.dumps(result).encode())
+
     def do_POST(self):
+        if self.path.startswith('/hermes/'):
+            if not rate_ok(self._client_ip(), 'HERMES'):
+                return self._send(429)
+            return self._hermes()
         if self._rate_limited():
             return self._send(429, b'too many requests', 'text/plain; charset=utf-8')
         path = self.path.split('?')[0].split('#')[0]
@@ -387,9 +431,12 @@ class Handler(BaseHTTPRequestHandler):
         if load_vault(vid) is not None:
             return self._send(409, b'vault exists', 'text/plain; charset=utf-8')
 
-        obj = dict(vault)
+        obj = {k: vault[k] for k in V3_FIELDS}
         obj['asha'] = asha
-        write_vault(vid, obj)
+        with hermes.LOCK:
+            if load_vault(vid) is not None:
+                return self._send(409)
+            write_vault(vid, obj)
         self._send(200, b'{"ok":true}')
 
     # ---------- PUT: обновление сейфа ----------
@@ -445,8 +492,36 @@ class Handler(BaseHTTPRequestHandler):
             obj['asha'] = new_asha if new_asha else old_asha
         if old_wsha:
             obj['wsha'] = old_wsha
-        write_vault(vid, obj)
-        self._send(200, b'{"ok":true}')
+        obj.pop('_hermes', None)
+        change = obj.pop('delegation', None)
+        result = {'ok': True}
+        with hermes.LOCK:
+            current = load_vault(vid)
+            if not current or current.get('asha') != old_asha:
+                return self._send(409)
+            if '_hermes' in current or change is not None:
+                h = current.get('_hermes') or hermes.empty()
+                revision = h['revision'] if '_hermes' in current else current['iv']
+                if not old_asha or not isinstance(change, dict) or change.get('base') != revision:
+                    return self._send(409)
+                try:
+                    grants = change['grants']
+                    if grants and not hermes.enabled(vid):
+                        return self._send(409)
+                    # Preserve existing envelopes and sessions on unrelated edits.
+                    for eid, grant in grants.items():
+                        if isinstance(grant, str):
+                            previous = h['grants'][eid]
+                            if grant != previous['version']:
+                                return self._send(409)
+                            grants[eid] = previous
+                    hermes.publish(h, grants)
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    return self._send(400)
+                obj['_hermes'] = h
+                result['revision'] = h['revision']
+            write_vault(vid, obj)
+        self._send(200, json.dumps(result).encode())
 
     def log_message(self, fmt, *args):
         sys.stderr.write('[passwarium] %s %s\n' % (self.address_string(), fmt % args))
@@ -464,7 +539,18 @@ def lan_addresses():
     return sorted(set(addrs))
 
 
+def expire_hermes():
+    while True:
+        time.sleep(1)
+        with hermes.LOCK:
+            obj = load_vault(hermes.VAULT)
+            if obj and '_hermes' in obj and hermes.sweep(obj['_hermes']):
+                write_vault(hermes.VAULT, obj)
+
+
 def main():
+    if hermes.VAULT and VAULT_ID_RE.fullmatch(hermes.VAULT):
+        threading.Thread(target=expire_hermes, daemon=True).start()
     argv = sys.argv[1:]
     port = int(argv[argv.index('--port') + 1]) if '--port' in argv else 8800
     bind = argv[argv.index('--bind') + 1] if '--bind' in argv else '127.0.0.1'

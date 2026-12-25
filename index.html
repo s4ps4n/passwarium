@@ -15,7 +15,9 @@
 <link rel="stylesheet" href="app.css">
 <script src="hash-wasm.js" defer></script>
 <script src="qr.js" defer></script>
+<script src="jose.js" defer></script>
 <script src="app.js" defer></script>
+<script src="hermes.js" defer></script>
 </head>
 <body>
 
@@ -80,6 +82,8 @@
   </div>
 
   <main>
+    <p id="h-notice" role="alert"></p>
+    <div id="h-requests"></div>
     <!-- ГЕНЕРАТОР: пароли с копированием — сразу после разблокировки, без скролла -->
     <section id="tab-gen">
       <div id="results-wrap">
@@ -120,6 +124,10 @@
         <div id="tlist" hidden></div>
       </div>
 
+      <div id="h-panel" class="card" hidden>
+        <button id="h-disable" class="act danger" type="button">Отключить Гермеса</button>
+        <details><summary>Журнал SSH</summary><div id="h-audit"></div></details>
+      </div>
       <div class="card settings">
         <div class="setrow">
           <label for="autolock">Автоблокировка</label>
@@ -179,6 +187,21 @@
   <input id="sheet-url" class="field" placeholder="example.com" maxlength="200" enterkeyhint="next" autocomplete="off" inputmode="url">
   <div class="field-label">Пароль</div>
   <input id="sheet-pw" class="field" placeholder="Пароль" maxlength="120" enterkeyhint="done" autocomplete="off">
+  <div class="setrow">
+    <label for="h-mode">Доступ Гермеса</label>
+    <select id="h-mode" class="sel">
+      <option value="off">Запрещён</option>
+      <option value="ask">По моему разрешению</option>
+      <option value="always">Постоянный</option>
+    </select>
+  </div>
+  <div id="h-extra" hidden>
+    <p class="small">Подпись — имя ресурса. В поле сайта укажите адрес SSH без схемы.</p>
+    <label>Порт SSH<input class="field" id="h-port" type="number" min="1" max="65535"></label>
+    <label>Проверенный отпечаток сервера<input class="field" id="h-hostkey" placeholder="SHA256:…" autocomplete="off"></label>
+    <label>Срок сессии, мин<input class="field" type="number" id="h-minutes" min="1" max="1440"></label>
+  </div>
+  <p id="h-help" class="small"></p>
   <div class="sheet-actions">
     <button id="sheet-cancel" class="btn-big" type="button">Отмена</button>
     <button id="sheet-ok" class="btn-big primary" type="button">Сохранить</button>
