@@ -1,0 +1,4 @@
+asyncssh==2.25.0
+jwcrypto==1.6.4
+mcp==1.30.0
+httpx>=0.28,<1

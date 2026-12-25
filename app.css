@@ -294,3 +294,10 @@ main section{margin:0}
 /* чекбокс «понимаю риск» */
 .weak-ok{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--muted);min-height:44px}
 .weak-ok input{width:20px;height:20px;accent-color:var(--accent)}
+
+#h-notice:empty {display:none}
+#h-requests, #h-audit, #h-notice {overflow-wrap:anywhere}
+#h-audit {max-height:40vh;overflow:auto}
+#h-panel details, #sheet .setrow {margin-top:14px}
+#sheet .setrow {flex-wrap:wrap}
+#h-extra .field {margin:4px 0 10px}

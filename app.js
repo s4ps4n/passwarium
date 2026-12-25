@@ -337,10 +337,14 @@ function authHeaders(extra) {
 }
 async function persistLocal() {
   if (!state.encKey) return;
+  const key = state.encKey;
   const blob = await encryptStateV3();
+  if (state.encKey !== key) return;
+  if (state.localOnly) blob.localOnly = true;
   localStorage.setItem('pw.blob.' + state.vaultId, JSON.stringify(blob));
 }
 async function markDirty() {
+  state.change = (state.change || 0) + 1;
   state.dirty = true;
   await persistLocal();                 // локальная копия обновляется сразу — работает и офлайн
   if (state.localOnly) {
@@ -359,21 +363,29 @@ async function pushVault(newAsha) {
   if (!state.dirty && !newAsha) return;
   if (!state.encKey || state.localOnly) return;
   try {
+    const key = state.encKey, change = state.change;
+    const entries = structuredClone([...state.entries.values()]);
     const blob = await encryptStateV3();
+    blob.delegation = await delegation.publication(entries);
+    if (key !== state.encKey || change !== state.change) return false;
     if (newAsha) blob.newasha = newAsha;   // ротация токена при смене мастер-пароля
     const r = await fetch('/vault/' + state.vaultId, {
       method: 'PUT',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(blob),
     });
-    if (r.status === 401) { setSync('off', 'Синхронизация отклонена'); return false; }
-    if (r.status === 429) { setSync('off', 'Сервер просит подождать'); return false; }
-    if (!r.ok) throw new Error(r.status);
-    state.dirty = false;
-    setSync('ok', 'Синхронизировано');
+    if (!r.ok) throw Error(r.status);
+    const result = await r.json();
+    if (key !== state.encKey) return false;
+    delegation.accepted(blob.delegation, result, blob.iv);
+    if (change === state.change) {
+      state.dirty = false;
+      setSync('ok', 'Синхронизировано');
+    } else if (!newAsha) await pushVault();
     return true;
   } catch (e) {
-    setSync('off', 'Нет связи');
+    delegation.failed();
+    setSync('off', e.message === '409' ? 'Обновите сейф' : 'Ошибка синхронизации');
     return false;
   }
 }
@@ -438,6 +450,7 @@ function showCreateOnly(note) {
   $('#btn-toggle-create').textContent = '← Разблокировать существующий';
 }
 function showMain() {
+  delegation.poll();
   $('#screen-lock').hidden = true;
   $('#screen-main').hidden = false;
   $('#legacy-banner').hidden = !state.legacy;
@@ -446,6 +459,9 @@ function showMain() {
   renderVault();
 }
 function lock() {
+  delegation.reset();
+  closeSheets();
+  $('#sheet-pw').value = '';
   state.encKey = null; state.authTok = null; state.kdf = null;
   state.entries = new Map();
   state.locked = true; state.dirty = false; state.legacy = false; state.localOnly = false;
@@ -507,7 +523,7 @@ async function unlockV3(mp, local, meta) {
     try { lists.push(await decryptV3(d.encKey, state.vaultId, local)); opened++; }
     catch (e) { lastErr = e; }
   }
-  const remote = await fetchRemoteBlob(d.authTok);
+  const remote = local?.localOnly ? null : await fetchRemoteBlob(d.authTok);
   if (remote === 'AUTH' && !opened) throw new Error('BAD_MAC');
   if (remote === 'THROTTLED') throw new Error('NO_NET');
   if (remote && remote !== 'AUTH' && remote !== 'THROTTLED' && remote !== null) {
@@ -516,8 +532,9 @@ async function unlockV3(mp, local, meta) {
   }
   if (!opened) throw lastErr || new Error('BAD_MAC');
   state.entries = mergeEntries(lists);
+  if (remoteList) delegation.reconcile(remote, remoteList);
   state.encKey = d.encKey; state.authTok = d.authTok; state.kdf = d.kdf;
-  state.legacy = false; state.localOnly = false;
+  state.legacy = false; state.localOnly = Boolean(local?.localOnly);
   state.locked = false;
   await persistLocal();
   if (!remote || remote === 'AUTH') {
@@ -586,6 +603,7 @@ async function createVault() {
       status = await createRemoteVault(state.vaultId, d.asha, blob, createToken);
     } catch (e) { status = -1; }
     if (status === 200) {
+      delegation.reconcile(blob, []);
       if (createToken) localStorage.setItem('pw.createToken', createToken);
       state.localOnly = false;
       location.hash = '#/v/' + state.vaultId;
@@ -679,6 +697,7 @@ async function migrateLegacy() {
     let status = -1;
     try { status = await createRemoteVault(state.vaultId, d.asha, blob, createToken); } catch (e) {}
     if (status === 200) {
+      delegation.reconcile(blob, []);
       if (createToken) localStorage.setItem('pw.createToken', createToken);
       state.localOnly = false;
     } else if (status === 403 && !createToken) {
@@ -788,6 +807,7 @@ function vaultCard(e, isTrash) {
     const bd = el('button', 'act danger', 'Удалить');
     bd.type = 'button';
     armDelete(bd, () => {
+      delete e.hermes;
       e.deleted = true;
       e.updatedAt = Date.now();
       markDirty();
@@ -801,6 +821,7 @@ function vaultCard(e, isTrash) {
     const br = el('button', 'act primary', 'Восстановить');
     br.type = 'button';
     br.addEventListener('click', () => {
+      delete e.hermes;
       e.deleted = false;
       e.updatedAt = Date.now();
       markDirty();
@@ -869,6 +890,7 @@ function openEntrySheet(entryId, pwForNew) {
   const e = entryId ? state.entries.get(entryId) : null;
   sheetCtx = { entryId: e ? e.id : null };
   $('#sheet-title').textContent = e ? 'Изменить запись' : 'Сохранить в сейф';
+  delegation.edit(e);
   $('#sheet-label').value = e ? e.label : '';
   $('#sheet-login').value = e ? (e.login || '') : '';
   $('#sheet-url').value = e ? (e.url || '') : '';
@@ -891,9 +913,13 @@ function commitSheet() {
   const url = $('#sheet-url').value.trim();
   const password = $('#sheet-pw').value;
   if (!password) { $('#sheet-pw').focus(); return; }
+  let hermes;
+  try { hermes = delegation.read(login, url); }
+  catch (err) { return toast(err.message); }
   if (sheetCtx && sheetCtx.entryId) {
     const e = state.entries.get(sheetCtx.entryId);
     if (e) {
+      e.hermes = hermes;
       e.label = label; e.login = login; e.url = url; e.password = password;
       e.updatedAt = Date.now();
       markDirty();
@@ -902,7 +928,7 @@ function commitSheet() {
   } else {
     const now = Date.now();
     const id = b64u8(rand(9)).replace(/[^A-Za-z0-9]/g, '').slice(0, 12);
-    state.entries.set(id, { id, label, login, url, password, createdAt: now, updatedAt: now, deleted: false });
+    state.entries.set(id, { id, label, login, url, password, hermes, createdAt: now, updatedAt: now, deleted: false });
     markDirty();
     toast('Сохранено в сейф');
   }
@@ -987,15 +1013,18 @@ async function importBackup(file) {
     if (blob.kdf.salt !== state.kdf.salt)
       return toast('Бэкап создан под другим мастер-паролем');
     // проверяем, что бэкап расшифровывается нашим ключом
-    await decryptV3(state.encKey, state.vaultId, blob);
-    if (!state.localOnly) {
-      const r = await fetch('/vault/' + state.vaultId, {
-        method: 'PUT', headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(blob),
-      });
-      if (!r.ok) throw new Error('http');
+    const restored = await decryptV3(state.encKey, state.vaultId, blob);
+    for (const entry of restored) delete entry.hermes;
+    const previous = state.entries;
+    state.change = (state.change || 0) + 1;
+    state.entries = mergeEntries([restored]);
+    state.dirty = true;
+    if (!state.localOnly && !await pushVault()) {
+      state.entries = previous;
+      throw Error('sync');
     }
-    await refreshFromServer();
+    await persistLocal();
+    renderVault();
     toast('Сейф восстановлен из бэкапа');
   } catch (e) {
     toast('Не удалось восстановить: файл повреждён или нет связи');
@@ -1198,7 +1227,7 @@ setInterval(() => {
   if (!state.locked && settings.autolock > 0 &&
       Date.now() - state.lastActivity > settings.autolock * 60000) lock();
 }, 5000);
-window.addEventListener('online', () => { if (state.dirty) pushVault(); });
+window.addEventListener('online', async () => { await delegation.poll(); if (state.dirty) pushVault(); });
 
 async function refreshFromServer() {
   if (!state.encKey) return;
@@ -1210,13 +1239,17 @@ async function refreshFromServer() {
   if (remote === 'THROTTLED') return setSync('off', 'Сервер просит подождать');
   if (remote === null) return setSync('ok', 'Синхронизировано');
   try {
-    const remoteList = await decryptV3(state.encKey, state.vaultId, remote);
+    const key = state.encKey;
+    const remoteList = await decryptV3(key, state.vaultId, remote);
+    if (!key || key !== state.encKey) return;
     const before = JSON.stringify([...state.entries.values()].sort((a, b) => a.id < b.id ? -1 : 1));
     state.entries = mergeEntries([[...state.entries.values()], remoteList]);
+    delegation.reconcile(remote, remoteList);
     const after = JSON.stringify([...state.entries.values()].sort((a, b) => a.id < b.id ? -1 : 1));
     renderVault();
-    if (before !== after) markDirty();
+    if (before !== after || state.dirty) markDirty();
     else setSync('ok', 'Синхронизировано');
+    delegation.poll();
   } catch (e) {
     setSync('off', 'Ошибка расшифровки');
   }

@@ -13,6 +13,12 @@ services:
       - vault-data:/data
     environment:
       PASSWARIUM_DATA: /data
+      PW_HERMES_VAULT: ${PW_HERMES_VAULT:-}
+      PW_HERMES_SPKI: ${PW_HERMES_SPKI:-}
+      PW_HERMES_TOKEN: ${PW_HERMES_TOKEN:-}
+      PW_TELEGRAM_TOKEN: ${PW_TELEGRAM_TOKEN:-}
+      PW_TELEGRAM_CHAT: ${PW_TELEGRAM_CHAT:-}
+      PW_APP_URL: ${PW_APP_URL:-}
       PW_CREATE_TOKEN: ${PW_CREATE_TOKEN:?задайте PW_CREATE_TOKEN}
       PW_TRUSTED_PROXIES: 127.0.0.1,172.16.0.0/12
     command: python3 server.py --port 8800 --bind 0.0.0.0
